@@ -1,7 +1,9 @@
-//! Keccak-256 hashing used to derive Solidity selectors.
+//! Keccak-256 hashing and Solidity selector derivation.
 //!
-//! The crate implements the original Keccak padding that Ethereum uses, so
-//! digests match the values produced by node tooling without any dependency.
+//! The crate ships the original Keccak padding used by Ethereum, so selectors
+//! match the values produced by node tooling without pulling any dependency.
+
+use std::fmt;
 
 const ROUND_CONSTANTS: [u64; 24] = [
     0x0000_0000_0000_0001,
@@ -104,6 +106,113 @@ pub fn keccak256(input: &[u8]) -> [u8; 32] {
     digest
 }
 
+/// Problems reported while parsing a signature or a hex literal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectorError {
+    EmptySignature,
+    MissingParenthesis,
+    UnbalancedParenthesis { position: usize },
+    UnexpectedCharacter { position: usize, found: char },
+    InvalidType { position: usize },
+    InvalidHex { position: usize },
+}
+
+impl fmt::Display for SelectorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SelectorError::EmptySignature => write!(f, "signature is empty"),
+            SelectorError::MissingParenthesis => write!(f, "signature has no opening parenthesis"),
+            SelectorError::UnbalancedParenthesis { position } => {
+                write!(f, "unbalanced parenthesis at byte {position}")
+            }
+            SelectorError::UnexpectedCharacter { position, found } => {
+                write!(f, "unexpected character {found:?} at byte {position}")
+            }
+            SelectorError::InvalidType { position } => {
+                write!(f, "argument type at byte {position} is not valid")
+            }
+            SelectorError::InvalidHex { position } => {
+                write!(f, "invalid hex digit at byte {position}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SelectorError {}
+
+/// A signature split into its name and its argument types.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Signature {
+    pub name: String,
+    pub args: Vec<String>,
+}
+
+impl Signature {
+    /// Rebuild the canonical form used for hashing.
+    pub fn canonical(&self) -> String {
+        format!("{}({})", self.name, self.args.join(","))
+    }
+}
+
+/// Parse `name(type,type,...)` without expanding type aliases.
+pub fn parse(signature: &str) -> Result<Signature, SelectorError> {
+    if signature.is_empty() {
+        return Err(SelectorError::EmptySignature);
+    }
+    let open = signature.find('(').ok_or(SelectorError::MissingParenthesis)?;
+    if !signature.ends_with(')') {
+        return Err(SelectorError::UnbalancedParenthesis { position: open });
+    }
+    let name = &signature[..open];
+    if name.is_empty() {
+        return Err(SelectorError::EmptySignature);
+    }
+    for (position, ch) in name.char_indices() {
+        if !(ch.is_ascii_alphanumeric() || ch == '_') {
+            return Err(SelectorError::UnexpectedCharacter { position, found: ch });
+        }
+    }
+    let inner = &signature[open + 1..signature.len() - 1];
+    if let Some(offset) = inner.find(|c| c == '(' || c == ')') {
+        return Err(SelectorError::UnbalancedParenthesis { position: open + 1 + offset });
+    }
+
+    let mut args = Vec::new();
+    if !inner.is_empty() {
+        let mut start = 0;
+        for (offset, ch) in inner.char_indices() {
+            if ch == ',' {
+                args.push(check_type(&inner[start..offset], open + 1 + start)?);
+                start = offset + 1;
+            } else if !(ch.is_ascii_alphanumeric() || ch == '[' || ch == ']') {
+                return Err(SelectorError::UnexpectedCharacter {
+                    position: open + 1 + offset,
+                    found: ch,
+                });
+            }
+        }
+        args.push(check_type(&inner[start..], open + 1 + start)?);
+    }
+
+    Ok(Signature { name: name.to_string(), args })
+}
+
+fn check_type(raw: &str, position: usize) -> Result<String, SelectorError> {
+    match raw.as_bytes().first() {
+        Some(byte) if byte.is_ascii_alphabetic() => Ok(raw.to_string()),
+        _ => Err(SelectorError::InvalidType { position }),
+    }
+}
+
+/// Compute the four-byte selector for a signature.
+pub fn selector(signature: &str) -> Result<[u8; 4], SelectorError> {
+    let parsed = parse(signature)?;
+    let digest = keccak256(parsed.canonical().as_bytes());
+    let mut out = [0u8; 4];
+    out.copy_from_slice(&digest[..4]);
+    Ok(out)
+}
+
 /// Lowercase hex encoding without a `0x` prefix.
 pub fn to_hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -111,4 +220,31 @@ pub fn to_hex(bytes: &[u8]) -> String {
         out.push_str(&format!("{byte:02x}"));
     }
     out
+}
+
+/// Decode a hex string, accepting an optional lowercase `0x` prefix.
+pub fn parse_hex(text: &str) -> Result<Vec<u8>, SelectorError> {
+    let digits = text.strip_prefix("0x").unwrap_or(text);
+    let raw = digits.as_bytes();
+    if raw.len() % 2 != 0 {
+        return Err(SelectorError::InvalidHex { position: raw.len() });
+    }
+    let mut out = Vec::with_capacity(raw.len() / 2);
+    let mut index = 0;
+    while index < raw.len() {
+        let high = hex_digit(raw[index]).ok_or(SelectorError::InvalidHex { position: index })?;
+        let low = hex_digit(raw[index + 1]).ok_or(SelectorError::InvalidHex { position: index + 1 })?;
+        out.push(high << 4 | low);
+        index += 2;
+    }
+    Ok(out)
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
