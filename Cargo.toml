@@ -10,4 +10,8 @@ description = "Compute Ethereum function selectors from signatures with a local 
 name = "keccak_selector"
 path = "src/lib.rs"
 
+[[bin]]
+name = "keccak-selector"
+path = "src/main.rs"
+
 [dependencies]
